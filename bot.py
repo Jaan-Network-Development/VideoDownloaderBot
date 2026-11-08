@@ -32,8 +32,9 @@ def log(*a):
 
 
 def safe(name: str, maxlen=100) -> str:
-    name = re.sub(r'[\\/:*?"<>|\x00-\x1f]', "", name).strip().strip(".")
-    return re.sub(r"\s+", " ", name)[:maxlen] or "untitled"
+    """Filesystem-safe name with no spaces: 'abbey brooks' -> 'abbey_brooks'."""
+    name = re.sub(r"[^\w]+", "_", name.strip())   # spaces, hyphens, punctuation -> _
+    return name.strip("_")[:maxlen].rstrip("_") or "untitled"
 
 
 class State:
@@ -194,6 +195,27 @@ def download(url, dest: Path, referer, retries=4):
     part.rename(dest)
 
 
+# ---------------------------------------------------------------- buffer limit
+def count_videos(out_dir: Path) -> int:
+    """Finished .mp4 files currently sitting in the downloads folder."""
+    return sum(1 for _ in out_dir.rglob("*.mp4"))
+
+
+def wait_for_slot(out_dir: Path, limit: int, poll: float):
+    """Block until the folder holds fewer than `limit` videos. Another service
+    consumes and deletes videos; each deletion frees a slot for the next one."""
+    if not limit:
+        return
+    announced = False
+    while count_videos(out_dir) >= limit:
+        if not announced:
+            log(f"  buffer full ({limit} videos) - waiting for videos to be removed...")
+            announced = True
+        time.sleep(poll)
+    if announced:
+        log("  slot free, continuing")
+
+
 # ---------------------------------------------------------------- main loop
 def process_actress(page, slug, name, args, state, out_dir):
     folder = out_dir / safe(name)
@@ -217,6 +239,7 @@ def process_actress(page, slug, name, args, state, out_dir):
             vid = re.search(r"/hdporn/(\d+)", href).group(1)
             if state.video_done(vid):
                 log(f"  skip {vid} (done)"); continue
+            wait_for_slot(out_dir, args.buffer, args.poll)
             try:
                 info = scrape_video(page, vurl, referer=url)
                 picked = ui_pick_source(info.pop("_page"), info.pop("_frame"), args.quality)
@@ -246,6 +269,10 @@ def main():
     ap.add_argument("--max-pages", type=int, default=0, help="per actress, 0 = all")
     ap.add_argument("--max-videos", type=int, default=0, help="per actress, 0 = all")
     ap.add_argument("--delay", type=float, default=3.0, help="seconds between videos")
+    ap.add_argument("--buffer", type=int, default=10,
+                    help="max videos kept in the output folder; waits for another "
+                         "service to delete some before downloading more (0 = no limit)")
+    ap.add_argument("--poll", type=float, default=10.0, help="seconds between buffer checks")
     ap.add_argument("--headed", action="store_true", help="show the browser")
     args = ap.parse_args()
 

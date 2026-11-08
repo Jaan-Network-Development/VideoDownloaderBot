@@ -1,0 +1,23 @@
+[Unit]
+Description=Video downloader bot (Playwright)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=videobot
+Group=videobot
+WorkingDirectory=/opt/videobot
+# Optional overrides, e.g. BOT_ARGS=--actress little-caprice --buffer 10
+EnvironmentFile=-/etc/videobot.env
+Environment=PYTHONUNBUFFERED=1
+# Group-writable so the consumer service (same group) can read/delete videos
+UMask=0002
+ExecStart=/opt/videobot/.venv/bin/python bot.py --out /var/lib/videobot/downloads --quality 720 --buffer 10 $BOT_ARGS
+# Restart on crash/network failure; a clean exit (everything downloaded) stays stopped
+Restart=on-failure
+RestartSec=30
+NoNewPrivileges=true
+
+[Install]
+WantedBy=multi-user.target
