@@ -2,7 +2,7 @@
 # Run on the VPS as root (Debian/Ubuntu):  sudo bash deploy/install.sh
 set -euo pipefail
 APP=/opt/videobot
-DATA=/var/lib/videobot/downloads
+DATA=/var/lib/videoupload/videosn
 
 apt-get update
 apt-get install -y python3 python3-venv rsync
@@ -17,7 +17,7 @@ python3 -m venv "$APP/.venv"
 export PLAYWRIGHT_BROWSERS_PATH=/opt/videobot/browsers
 "$APP/.venv/bin/playwright" install --with-deps chromium
 
-chown -R videobot:videobot "$APP" /var/lib/videobot
+chown -R videobot:videobot "$APP" /var/lib/videoupload
 chmod 2775 "$DATA"
 grep -q PLAYWRIGHT_BROWSERS_PATH /etc/videobot.env 2>/dev/null || \
   echo 'PLAYWRIGHT_BROWSERS_PATH=/opt/videobot/browsers' >> /etc/videobot.env

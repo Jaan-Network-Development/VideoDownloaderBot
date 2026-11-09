@@ -44,8 +44,22 @@ class State:
         if path.exists():
             self.data.update(json.loads(path.read_text()))
 
+    OWN_KEYS = ("done_videos", "done_actresses")
+
     def save(self):
-        self.path.write_text(json.dumps(self.data, indent=1))
+        # The uploader writes its own keys (uploaded_videos, uploaded_actresses) to this same
+        # file, so re-read it and replace only our keys; never overwrite the whole file.
+        try:
+            current = json.loads(self.path.read_text())
+            if not isinstance(current, dict):
+                current = {}
+        except (OSError, ValueError):
+            current = {}
+        for k in self.OWN_KEYS:
+            current[k] = self.data[k]
+        tmp = self.path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(current, indent=1))
+        tmp.replace(self.path)
 
     def video_done(self, vid): return vid in self.data["done_videos"]
     def actress_done(self, s): return s in self.data["done_actresses"]
