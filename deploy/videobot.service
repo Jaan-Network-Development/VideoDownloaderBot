@@ -13,7 +13,7 @@ EnvironmentFile=-/etc/videobot.env
 Environment=PYTHONUNBUFFERED=1
 # Group-writable so the consumer service (same group) can read/delete videos
 UMask=0002
-ExecStart=/opt/videobot/.venv/bin/python bot.py --out /var/lib/videoupload/videosn --quality 720 --buffer 10 $BOT_ARGS
+ExecStart=/opt/videobot/.venv/bin/python bot.py --out /var/lib/videobot/upload_downloads --quality 720 --buffer 10 $BOT_ARGS
 # Restart on crash/network failure; a clean exit (everything downloaded) stays stopped
 Restart=on-failure
 RestartSec=30
