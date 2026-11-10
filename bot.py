@@ -12,7 +12,7 @@ Flow:
 
 State is kept in downloads/state.json so re-running resumes where it stopped.
 """
-import argparse, json, re, sys, time
+import argparse, json, platform, re, sys, time
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -20,8 +20,10 @@ import requests
 from playwright.sync_api import sync_playwright, TimeoutError as PWTimeout
 
 BASE = "https://hqporner.com"
-UA = ("Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) "
-      "Chrome/124.0 Safari/537.36")
+_OS = "Windows NT 10.0; Win64; x64" if platform.system() == "Windows" else "X11; Linux x86_64"
+UA = f"Mozilla/5.0 ({_OS}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
+WIN_RESERVED = {"con", "prn", "aux", "nul", *(f"com{i}" for i in range(1, 10)),
+                *(f"lpt{i}" for i in range(1, 10))}
 QUALITY_ORDER = ["1080", "720", "hd", "360", "sd"]
 PLAYER_SEL = ("iframe[src*='/video/'], iframe[src*='flyflv.com/movies/player'], "
               "iframe[src*='hqwo.cc/player'], iframe[src*='/player/']")
@@ -34,7 +36,8 @@ def log(*a):
 def safe(name: str, maxlen=100) -> str:
     """Filesystem-safe name with no spaces: 'abbey brooks' -> 'abbey_brooks'."""
     name = re.sub(r"[^\w]+", "_", name.strip())   # spaces, hyphens, punctuation -> _
-    return name.strip("_")[:maxlen].rstrip("_") or "untitled"
+    name = name.strip("_")[:maxlen].rstrip("_") or "untitled"
+    return f"_{name}" if name.lower() in WIN_RESERVED else name   # CON, NUL... are illegal on Windows
 
 
 class State:
@@ -42,7 +45,7 @@ class State:
         self.path = path
         self.data = {"done_videos": [], "done_actresses": []}
         if path.exists():
-            self.data.update(json.loads(path.read_text()))
+            self.data.update(json.loads(path.read_text(encoding="utf-8")))
 
     OWN_KEYS = ("done_videos", "done_actresses")
 
@@ -50,7 +53,7 @@ class State:
         # The uploader writes its own keys (uploaded_videos, uploaded_actresses) to this same
         # file, so re-read it and replace only our keys; never overwrite the whole file.
         try:
-            current = json.loads(self.path.read_text())
+            current = json.loads(self.path.read_text(encoding="utf-8"))
             if not isinstance(current, dict):
                 current = {}
         except (OSError, ValueError):
@@ -58,7 +61,7 @@ class State:
         for k in self.OWN_KEYS:
             current[k] = self.data[k]
         tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(current, indent=1))
+        tmp.write_text(json.dumps(current, indent=1), encoding="utf-8")
         tmp.replace(self.path)
 
     def video_done(self, vid): return vid in self.data["done_videos"]
@@ -206,7 +209,7 @@ def download(url, dest: Path, referer, retries=4):
             if attempt == retries:
                 raise
             time.sleep(5 * attempt)
-    part.rename(dest)
+    part.replace(dest)   # replace(), not rename(): rename fails on Windows if dest exists
 
 
 # ---------------------------------------------------------------- buffer limit
@@ -264,7 +267,8 @@ def process_actress(page, slug, name, args, state, out_dir):
                 if not dest.exists():
                     download(src, dest, referer=info["player"])
                 info.update(id=vid, quality=q, download_url=src, model=name, file=dest.name)
-                (folder / f"{fname}.json").write_text(json.dumps(info, indent=1, ensure_ascii=False))
+                (folder / f"{fname}.json").write_text(json.dumps(info, indent=1, ensure_ascii=False),
+                                                          encoding="utf-8")
                 state.mark_video(vid); count += 1
             except Exception as e:
                 log(f"  FAILED {vid}: {e}")
@@ -290,7 +294,12 @@ def main():
     ap.add_argument("--headed", action="store_true", help="show the browser")
     args = ap.parse_args()
 
-    out_dir = Path(args.out); out_dir.mkdir(exist_ok=True)
+    # Windows consoles default to a legacy codepage; titles may contain any Unicode
+    for stream in (sys.stdout, sys.stderr):
+        try: stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception: pass
+
+    out_dir = Path(args.out).resolve(); out_dir.mkdir(parents=True, exist_ok=True)
     state = State(out_dir / "state.json")
 
     with sync_playwright() as p:
