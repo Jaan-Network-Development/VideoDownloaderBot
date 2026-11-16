@@ -10,7 +10,7 @@ Flow:
 
 State is kept in downloads_veporn/state.json so re-running resumes where it stopped.
 """
-import argparse, json, platform, re, sys, time
+import argparse, json, platform, re, struct, sys, time
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -39,14 +39,21 @@ class State:
     def __init__(self, path: Path):
         self.path = path
         self.done = []
+        self.skipped = []
         if path.exists():
             try:
-                self.done = json.loads(path.read_text(encoding="utf-8")).get("done_videos", [])
+                d = json.loads(path.read_text(encoding="utf-8"))
+                self.done = d.get("done_videos", [])
+                self.skipped = d.get("skipped_short_veporn", [])
             except ValueError:
                 pass
 
+    def mark_skipped(self, vid):
+        self.skipped.append(vid); self.mark(None)
+
     def mark(self, vid):
-        self.done.append(vid)
+        if vid is not None:
+            self.done.append(vid)
         # the uploader keeps its own keys (uploaded_videos...) in this same file: replace only ours
         try:
             current = json.loads(self.path.read_text(encoding="utf-8"))
@@ -55,6 +62,7 @@ class State:
         except (OSError, ValueError):
             current = {}
         current["done_videos"] = self.done
+        current["skipped_short_veporn"] = self.skipped
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(current, indent=1), encoding="utf-8")
         tmp.replace(self.path)
@@ -130,6 +138,57 @@ def scrape_video(page, url):
 
 
 # ---------------------------------------------------------------- download
+def mp4_duration(url, referer):
+    """Video length in seconds, read from the MP4 header (moov/mvhd box) with a few
+    small Range requests - nothing is downloaded. Returns None if it can't be read."""
+    headers = {"User-Agent": UA, "Referer": referer}
+    total = None
+
+    def read(off, n):
+        nonlocal total
+        h = {**headers, "Range": f"bytes={off}-{off + n - 1}"}
+        with requests.get(url, headers=h, stream=True, timeout=30) as r:
+            r.raise_for_status()
+            if r.status_code != 206:
+                raise IOError("server ignores Range requests")
+            m = re.search(r"/(\d+)$", r.headers.get("Content-Range", ""))
+            if m:
+                total = int(m.group(1))
+            return r.raw.read(n)
+
+    try:
+        off = 0
+        for _ in range(64):                       # walk the top-level boxes
+            hdr = read(off, 16)
+            if len(hdr) < 8:
+                return None
+            size, typ = struct.unpack(">I4s", hdr[:8])
+            hlen = 8
+            if size == 1:
+                size, hlen = struct.unpack(">Q", hdr[8:16])[0], 16
+            elif size == 0:
+                size = (total or 0) - off
+            if size < hlen:
+                return None
+            if typ == b"moov":
+                data = read(off + hlen, min(size - hlen, 65536))
+                i = data.find(b"mvhd")
+                if i < 0:
+                    return None
+                p = i + 4                         # version byte
+                if data[p] == 1:
+                    timescale, dur = struct.unpack(">IQ", data[p + 20:p + 32])
+                else:
+                    timescale, dur = struct.unpack(">II", data[p + 12:p + 20])
+                return dur / timescale if timescale else None
+            off += size
+            if total and off >= total:
+                return None
+    except Exception as e:
+        log(f"    could not read duration: {e}")
+    return None
+
+
 def download(url, dest: Path, referer, retries=4):
     part = dest.with_suffix(".mp4.part")
     for attempt in range(1, retries + 1):
@@ -189,6 +248,8 @@ def main():
                     help="max videos kept in the output folder; waits for another service "
                          "to delete some before downloading more (0 = no limit)")
     ap.add_argument("--poll", type=float, default=10.0, help="seconds between buffer checks")
+    ap.add_argument("--min-minutes", type=float, default=11.0,
+                    help="never download videos shorter than this (0 = no limit)")
     ap.add_argument("--headed", action="store_true", help="show the browser")
     args = ap.parse_args()
 
@@ -219,9 +280,19 @@ def main():
                 slug = href.strip("/")
                 if slug in state.done:
                     log(f"  skip {slug} (done)"); continue
+                if slug in state.skipped:
+                    log(f"  skip {slug} (too short)"); continue
                 wait_for_slot(out_dir, args.buffer, args.poll)
                 try:
                     info = scrape_video(vpage, urljoin(BASE, href))
+                    dur = mp4_duration(info["download_url"], BASE + "/")
+                    if args.min_minutes:
+                        if dur is None:
+                            log(f"  skip {slug}: length unknown, will retry next run")
+                            time.sleep(args.delay); continue
+                        if dur < args.min_minutes * 60:
+                            log(f"  skip {slug}: {dur/60:.1f} min < {args.min_minutes:g} min")
+                            state.mark_skipped(slug); time.sleep(args.delay); continue
                     m = re.search(r"-(\d+)$", slug)
                     fname = f"{m.group(1) if m else 'x'}-{safe(info['title'])}"
                     folder = out_dir / model_folder(info)
@@ -229,7 +300,7 @@ def main():
                     dest = folder / f"{fname}.mp4"
                     log(f"  {slug} '{info['title']}' [{folder.name}] cats={info['categories']}")
                     stars = info["pornstars"]
-                    info.update(id=slug, file=dest.name, actresses=stars, model=stars[0] if stars else "")
+                    info.update(id=slug, file=dest.name, duration=round(dur) if dur else None, actresses=stars, model=stars[0] if stars else "")
                     if not dest.exists():
                         download(info["download_url"], dest, referer=BASE + "/")
                     (folder / f"{fname}.json").write_text(
