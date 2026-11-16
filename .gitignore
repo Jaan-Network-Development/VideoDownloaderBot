@@ -2,3 +2,6 @@
 downloads/
 __pycache__/
 *.part
+logs/
+config.bat
+node_modules
