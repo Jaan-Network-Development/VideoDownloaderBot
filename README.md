@@ -33,3 +33,12 @@ Optional autostart at logon with auto-restart:
 
 Windows notes: output defaults to `downloads\` next to the script; use `--out D:\videos` to change it.
 If the uploader runs on the same machine, point both at the same folder.
+
+## Veporn (separate bot)
+`veporn_bot.py` / `run_veporn.bat` scrape https://veporn.com: Videos tab → "Newest" filter → scroll
+(infinite list) → download each video's MP4, newest first, with the same rules as `bot.py` (one `<Actress>/` folder per model, buffer of 10, resume). Output goes to
+`downloads_veporn\` with its own `state.json`.
+```bat
+run_veporn.bat                         :: all latest videos, buffer of 10
+run_veporn.bat --max-videos 5 --headed :: limit / show browser
+```
