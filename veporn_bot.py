@@ -10,7 +10,8 @@ Flow:
 
 State is kept in downloads_veporn/state.json so re-running resumes where it stopped.
 """
-import argparse, json, platform, re, sys, time
+import argparse, json, platform, re, struct, sys, time
+from collections import deque
 from pathlib import Path
 from urllib.parse import urljoin
 
@@ -39,14 +40,21 @@ class State:
     def __init__(self, path: Path):
         self.path = path
         self.done = []
+        self.skipped = []
         if path.exists():
             try:
-                self.done = json.loads(path.read_text(encoding="utf-8")).get("done_videos", [])
+                d = json.loads(path.read_text(encoding="utf-8"))
+                self.done = d.get("done_videos", [])
+                self.skipped = d.get("skipped_short_veporn", [])
             except ValueError:
                 pass
 
+    def mark_skipped(self, vid):
+        self.skipped.append(vid); self.mark(None)
+
     def mark(self, vid):
-        self.done.append(vid)
+        if vid is not None:
+            self.done.append(vid)
         # the uploader keeps its own keys (uploaded_videos...) in this same file: replace only ours
         try:
             current = json.loads(self.path.read_text(encoding="utf-8"))
@@ -55,6 +63,7 @@ class State:
         except (OSError, ValueError):
             current = {}
         current["done_videos"] = self.done
+        current["skipped_short_veporn"] = self.skipped
         tmp = self.path.with_suffix(".json.tmp")
         tmp.write_text(json.dumps(current, indent=1), encoding="utf-8")
         tmp.replace(self.path)
@@ -130,7 +139,64 @@ def scrape_video(page, url):
 
 
 # ---------------------------------------------------------------- download
-def download(url, dest: Path, referer, retries=4):
+def mp4_duration(url, referer):
+    """Video length in seconds, read from the MP4 header (moov/mvhd box) with a few
+    small Range requests - nothing is downloaded. Returns None if it can't be read."""
+    headers = {"User-Agent": UA, "Referer": referer}
+    total = None
+
+    def read(off, n):
+        nonlocal total
+        h = {**headers, "Range": f"bytes={off}-{off + n - 1}"}
+        with requests.get(url, headers=h, stream=True, timeout=30) as r:
+            r.raise_for_status()
+            if r.status_code != 206:
+                raise IOError("server ignores Range requests")
+            m = re.search(r"/(\d+)$", r.headers.get("Content-Range", ""))
+            if m:
+                total = int(m.group(1))
+            return r.raw.read(n)
+
+    try:
+        off = 0
+        for _ in range(64):                       # walk the top-level boxes
+            hdr = read(off, 16)
+            if len(hdr) < 8:
+                return None
+            size, typ = struct.unpack(">I4s", hdr[:8])
+            hlen = 8
+            if size == 1:
+                size, hlen = struct.unpack(">Q", hdr[8:16])[0], 16
+            elif size == 0:
+                size = (total or 0) - off
+            if size < hlen:
+                return None
+            if typ == b"moov":
+                data = read(off + hlen, min(size - hlen, 65536))
+                i = data.find(b"mvhd")
+                if i < 0:
+                    return None
+                p = i + 4                         # version byte
+                if data[p] == 1:
+                    timescale, dur = struct.unpack(">IQ", data[p + 20:p + 32])
+                else:
+                    timescale, dur = struct.unpack(">II", data[p + 12:p + 20])
+                return dur / timescale if timescale else None
+            off += size
+            if total and off >= total:
+                return None
+    except Exception as e:
+        log(f"    could not read duration: {e}")
+    return None
+
+
+class Interrupted(Exception):
+    """A newer video appeared at the front of the Newest list: the current download is paused."""
+
+
+def download(url, dest: Path, referer, retries=4, should_stop=None, check_every=20):
+    """Resumable MP4 download. should_stop() is polled every check_every seconds; when it returns
+    True the .part file is kept (resumed later with a Range request) and Interrupted is raised."""
     part = dest.with_suffix(".mp4.part")
     for attempt in range(1, retries + 1):
         try:
@@ -145,10 +211,15 @@ def download(url, dest: Path, referer, retries=4):
                 if have and r.status_code != 206:
                     have = 0
                 total = int(r.headers.get("Content-Length", 0)) + have
-                done, last = have, time.time()
+                done, last, last_check = have, time.time(), time.time()
                 with open(part, "ab" if have else "wb") as f:
                     for chunk in r.iter_content(1 << 20):
                         f.write(chunk); done += len(chunk)
+                        if should_stop and time.time() - last_check > check_every:
+                            last_check = time.time()
+                            if should_stop():
+                                print()
+                                raise Interrupted()
                         if time.time() - last > 5 and total:
                             print(f"\r    {done/1e6:8.1f}/{total/1e6:.1f} MB ({done*100/total:.0f}%)",
                                   end="", flush=True)
@@ -157,6 +228,8 @@ def download(url, dest: Path, referer, retries=4):
                 if total and done < total:
                     raise IOError("incomplete download")
             break
+        except Interrupted:
+            raise
         except Exception as e:
             log(f"    download attempt {attempt}/{retries} failed: {e}")
             if attempt == retries:
@@ -166,7 +239,7 @@ def download(url, dest: Path, referer, retries=4):
 
 
 # ---------------------------------------------------------------- buffer limit
-def wait_for_slot(out_dir: Path, limit: int, poll: float):
+def wait_for_slot(out_dir: Path, limit: int, poll: float, on_poll=None):
     if not limit:
         return
     announced = False
@@ -174,6 +247,8 @@ def wait_for_slot(out_dir: Path, limit: int, poll: float):
         if not announced:
             log(f"  buffer full ({limit} videos) - waiting for videos to be removed...")
             announced = True
+        if on_poll:
+            on_poll()
         time.sleep(poll)
     if announced:
         log("  slot free, continuing")
@@ -189,6 +264,8 @@ def main():
                     help="max videos kept in the output folder; waits for another service "
                          "to delete some before downloading more (0 = no limit)")
     ap.add_argument("--poll", type=float, default=10.0, help="seconds between buffer checks")
+    ap.add_argument("--min-minutes", type=float, default=11.0,
+                    help="never download videos shorter than this (0 = no limit)")
     ap.add_argument("--headed", action="store_true", help="show the browser")
     args = ap.parse_args()
 
@@ -200,6 +277,8 @@ def main():
     migrate_flat(out_dir)
     state = State(out_dir / "state.json")
     seen, count = set(), 0
+    backlog = deque()     # older videos, in list order (newest first), filled by scrolling
+    priority = deque()    # videos that appeared at the front of "Newest" while we were busy
 
     with sync_playwright() as p:
         browser = p.chromium.launch(headless=not args.headed)
@@ -207,39 +286,79 @@ def main():
         page = ctx.new_page(); page.set_default_timeout(30000)
         # separate tab for video pages so the infinite-scroll list keeps its position
         vpage = ctx.new_page(); vpage.set_default_timeout(30000)
+        # third tab only re-reads the front of the Newest list to spot brand-new videos
+        fpage = ctx.new_page(); fpage.set_default_timeout(30000)
+
+        def enqueue(hrefs, target):
+            added = []
+            for h in hrefs:
+                if h not in seen:
+                    seen.add(h)
+                    if h.strip("/") not in state.done:
+                        added.append(h)
+            # `added` is newest-first; the queue is consumed from the left
+            target.extend(added)
+            return added
+
+        def check_front(force=False):
+            """Look at the front of Newest; anything not seen yet is a new upload -> priority."""
+            try:
+                fpage.goto(LIST_URL, wait_until="domcontentloaded")
+                fpage.wait_for_selector(CARD_SEL, timeout=20000)
+                fresh = enqueue(card_links(fpage)[:40], priority)
+            except Exception as e:
+                log(f"  (front check failed: {str(e)[:80]})")
+                return False
+            if fresh:
+                log(f"  NEW at the front of Newest: {[h.strip('/') for h in fresh]} - prioritised")
+            return bool(fresh)
+
+        def front_has_new():
+            return check_front() or bool(priority)
 
         open_latest(page)
         log("Videos > Newest loaded")
+        enqueue(card_links(page), backlog)
+
         while True:
-            links = [h for h in card_links(page) if h not in seen]
-            for href in links:
-                seen.add(href)
-                if args.max_videos and count >= args.max_videos:
-                    browser.close(); return
-                slug = href.strip("/")
-                if slug in state.done:
-                    log(f"  skip {slug} (done)"); continue
-                wait_for_slot(out_dir, args.buffer, args.poll)
-                try:
-                    info = scrape_video(vpage, urljoin(BASE, href))
-                    m = re.search(r"-(\d+)$", slug)
-                    fname = f"{m.group(1) if m else 'x'}-{safe(info['title'])}"
-                    folder = out_dir / model_folder(info)
-                    folder.mkdir(parents=True, exist_ok=True)
-                    dest = folder / f"{fname}.mp4"
-                    log(f"  {slug} '{info['title']}' [{folder.name}] cats={info['categories']}")
-                    stars = info["pornstars"]
-                    info.update(id=slug, file=dest.name, actresses=stars, model=stars[0] if stars else "")
-                    if not dest.exists():
-                        download(info["download_url"], dest, referer=BASE + "/")
-                    (folder / f"{fname}.json").write_text(
-                        json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
-                    state.mark(slug); count += 1
-                except Exception as e:
-                    log(f"  FAILED {slug}: {e}")
-                time.sleep(args.delay)
-            if not load_more(page, len(seen)):
-                log("end of list"); break
+            if args.max_videos and count >= args.max_videos:
+                break
+            if not priority and not backlog:
+                if not load_more(page, len(seen)):
+                    log("end of list"); break
+                enqueue(card_links(page), backlog)
+                continue
+            # wait for a free buffer slot (keep watching the front while waiting), then pick:
+            # a newer video always goes before the older backlog
+            wait_for_slot(out_dir, args.buffer, args.poll, on_poll=check_front)
+            check_front()
+            href = priority.popleft() if priority else backlog.popleft()
+            slug = href.strip("/")
+            if slug in state.done:
+                log(f"  skip {slug} (done)"); continue
+            try:
+                info = scrape_video(vpage, urljoin(BASE, href))
+                m = re.search(r"-(\d+)$", slug)
+                fname = f"{m.group(1) if m else 'x'}-{safe(info['title'])}"
+                folder = out_dir / model_folder(info)
+                folder.mkdir(parents=True, exist_ok=True)
+                dest = folder / f"{fname}.mp4"
+                log(f"  {slug} '{info['title']}' [{folder.name}] cats={info['categories']}")
+                stars = info["pornstars"]
+                info.update(id=slug, file=dest.name, actresses=stars, model=stars[0] if stars else "")
+                if not dest.exists():
+                    download(info["download_url"], dest, referer=BASE + "/", should_stop=front_has_new)
+                (folder / f"{fname}.json").write_text(
+                    json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
+                state.mark(slug); count += 1
+            except Interrupted:
+                # hold this one: it resumes from its .part file right after the new videos
+                log(f"  PAUSED {slug}: newer video(s) first ({len(priority)} waiting)")
+                backlog.appendleft(href)
+                continue
+            except Exception as e:
+                log(f"  FAILED {slug}: {e}")
+            time.sleep(args.delay)
         browser.close()
 
 
