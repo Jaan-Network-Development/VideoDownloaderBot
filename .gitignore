@@ -5,3 +5,5 @@ __pycache__/
 downloads_veporn/
 downloads_xhaccess/
 logs/
+config.bat
+node_modules

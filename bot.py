@@ -12,6 +12,7 @@ Flow:
 
 State is kept in downloads/state.json so re-running resumes where it stopped.
 """
+import utils.session
 import argparse, json, os, platform, re, struct, sys, time
 from contextlib import contextmanager
 from pathlib import Path

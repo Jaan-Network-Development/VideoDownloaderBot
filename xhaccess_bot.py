@@ -13,6 +13,7 @@ Resumable: state.json lists finished videos; an interrupted video resumes from i
 Usage:
   python xhaccess_bot.py https://xhaccess.com/channels/tuktuk-patrol
   python xhaccess_bot.py tuktuk-patrol other-channel --quality 720 --max-videos 5
+Only videos with the "full video" badge are downloaded (add --all-videos for every video).
 """
 import argparse, json, platform, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -128,14 +129,37 @@ def scrape_video(url):
 
 
 # ---------------------------------------------------------------- download
+def listed_variants(master_url):
+    """{height: playlist url} as listed inside the master playlist itself (some videos list only
+    AV1 variants there, each with its own signed address)."""
+    out = {}
+    try:
+        lines = session.get(master_url, timeout=30).text.splitlines()
+    except requests.RequestException:
+        return out
+    for i, line in enumerate(lines):
+        m = re.search(r"RESOLUTION=\d+x(\d+)", line)
+        if m and i + 1 < len(lines) and lines[i + 1].strip() and not lines[i + 1].startswith("#"):
+            out[int(m.group(1))] = urljoin(master_url, lines[i + 1].strip())
+    return out
+
+
 def pick_variant(master_url, max_height):
-    """H.264 playlist of the best quality <= max_height. The master only advertises up to 480p,
-    but the 720p/1080p playlists exist beside it, so probe them directly."""
+    """Best quality <= max_height: the H.264 playlist beside the master if it answers (the master
+    only advertises up to 480p there, but 720p/1080p exist), else the variant the master itself
+    lists (AV1 for some videos). Qualities answering 403/404 are skipped."""
     base = master_url.replace("_TPL_.av1.mp4.m3u8", "")
-    for h in (1080, 720, 480, 240, 144):
-        if h <= max_height:
-            url = f"{base}{h}p.h264.mp4.m3u8"
-            r = get(url)
+    listed = listed_variants(master_url)
+    for h in sorted({1080, 720, 480, 240, 144} | set(listed), reverse=True):
+        if h > max_height:
+            continue
+        for url in (f"{base}{h}p.h264.mp4.m3u8", listed.get(h)):
+            if not url:
+                continue
+            try:
+                r = session.get(url, timeout=30)
+            except requests.RequestException:
+                continue
             if r.status_code == 200 and "#EXTINF" in r.text:
                 return url, h
     raise RuntimeError("no suitable quality found")
@@ -256,6 +280,8 @@ def main():
     ap.add_argument("--max-videos", type=int, default=0, help="per channel, 0 = all")
     ap.add_argument("--min-minutes", type=float, default=0, help="skip videos shorter than this (default: none)")
     ap.add_argument("--delay", type=float, default=2.0, help="seconds between videos")
+    ap.add_argument("--all-videos", action="store_true",
+                    help='also download videos without the "full video" badge (default: badge only)')
     args = ap.parse_args()
 
     for stream in (sys.stdout, sys.stderr):
@@ -269,6 +295,8 @@ def main():
         for it in channel_videos(slug):
             if args.max_videos and n >= args.max_videos:
                 break
+            if not (args.all_videos or it.get("hasProducerBadge")):
+                continue      # only videos carrying the "full video" badge
             res = process_video(it, slug, out_dir, state, args.quality, args.min_minutes * 60)
             if res in ("ok", "failed"):
                 n += 1
