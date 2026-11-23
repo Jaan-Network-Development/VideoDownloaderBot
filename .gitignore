@@ -2,8 +2,6 @@
 downloads/
 __pycache__/
 *.part
-<<<<<<< HEAD
 downloads_veporn/
-=======
+downloads_xhaccess/
 logs/
->>>>>>> 22677bba82a1a8bdccd451d7f16f095cc7e03f86

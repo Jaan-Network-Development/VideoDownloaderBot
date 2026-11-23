@@ -42,3 +42,14 @@ If the uploader runs on the same machine, point both at the same folder.
 run_veporn.bat                         :: all latest videos, buffer of 10
 run_veporn.bat --max-videos 5 --headed :: limit / show browser
 ```
+
+## xhaccess.com (channel-wise, separate bot)
+`xhaccess_bot.py` scrapes whole channels over plain HTTP (no browser): channel pages → video pages →
+signed HLS playlist → best quality up to `--quality` (default 1080p) → one full-length `.mp4`
+(H.264/AAC, plays everywhere; ffmpeg via the bundled `imageio-ffmpeg`). Output: `downloads_xhaccess/<channel>/<id>-<title>.mp4` + `.json`;
+resumable via `downloads_xhaccess/state.json`.
+```bash
+.venv/bin/python xhaccess_bot.py https://xhaccess.com/channels/tuktuk-patrol
+.venv/bin/python xhaccess_bot.py tuktuk-patrol other-channel --quality 720 --max-videos 5
+```
+Needs `requests` and `imageio-ffmpeg` (`pip install -r requirements.txt`). Shorts are skipped; use `--min-minutes N` to also drop short clips.
