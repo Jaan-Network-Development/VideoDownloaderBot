@@ -139,7 +139,10 @@ def process(vid, url, state: State):
     download(info["mp4"], dest)
     dest.with_suffix(".json").write_text(
         json.dumps({"id": f"{PFX}-{vid}", "url": url, "title": info["title"], "height": info["height"],
-                    "categories": info["categories"], "added": info["added"], "file": dest.name}, indent=1),
+                    "categories": info["categories"], "added": info["added"], "file": dest.name,
+                    # TEMPORARY: the scraped trendyporn mp4 url; myupload_worker sends it to myupload
+                    # via the API (POST /videos/remote). Replace with our own myupload urls later.
+                    "download_url": info["mp4"]}, indent=1),
         encoding="utf-8")
     state.mark(vid)
     log(f"[{vid}] done -> {dest.name} ({dest.stat().st_size / 1e6:.0f} MB)")
