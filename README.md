@@ -53,3 +53,20 @@ resumable via `downloads_xhaccess/state.json`.
 .venv/bin/python xhaccess_bot.py tuktuk-patrol other-channel --quality 720 --max-videos 5
 ```
 Needs `requests` and `imageio-ffmpeg` (`pip install -r requirements.txt`). Shorts are skipped; use `--min-minutes N` to also drop short clips.
+
+## One shared folder, 4 services, quota
+All four services (`bot.py` = hq, `veporn_bot.py`, `xhaccess_bot.py`, `trendyporn_bot.py`) run in separate
+terminals and write **flat** into `downloads/` (no sub folders). File names carry the site prefix:
+`hq-`, `vp-`, `xh-`, `tp-` + `<id>-<title>.mp4` (+ `.json`).
+
+- each service keeps at most `--limit` (default **5**) of its own videos in the folder
+- all services together keep at most `--total-limit` (default **20**)
+- when the uploader removes a video, the next download starts automatically (a `.part` already counts)
+- history (`done_*` lists per site) is in `downloads/state.json`; nothing is downloaded twice
+
+```bash
+.venv/bin/python bot.py
+.venv/bin/python veporn_bot.py
+.venv/bin/python xhaccess_bot.py tuktuk-patrol
+.venv/bin/python trendyporn_bot.py        # watches the newest 20 on /most-recent/, downloads only new ones, 720p
+```

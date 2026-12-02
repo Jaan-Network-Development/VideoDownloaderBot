@@ -7,11 +7,12 @@ Flow:
   3. /hdporn/<id>-<name>.html    -> title, actresses, categories
   4. player iframe (mydaddy.cc)  -> <source> MP4 urls read straight from the DOM
                                     (same URLs the player's download button uses)
-  5. stream MP4 to downloads/<Actress>/<id>-<title>.mp4 (+ .json metadata),
+  5. stream MP4 to downloads/hq-<id>-<title>.mp4 (+ .json metadata),
      then continue with next video / next page / next actress.
 
 State is kept in downloads/state.json so re-running resumes where it stopped.
 """
+import shared
 import argparse, json, os, platform, re, struct, sys, time
 from contextlib import contextmanager
 from pathlib import Path
@@ -175,7 +176,7 @@ class State:
 
     def seed_titles(self, out_dir: Path):
         """Add titles of videos already waiting in the folder (downloaded before this check existed)."""
-        for f in out_dir.rglob("*.json"):
+        for f in out_dir.glob("*.json"):
             if f.name in ("state.json", "myupload_links.json"):
                 continue
             try:
@@ -380,30 +381,22 @@ def download(url, dest: Path, referer, retries=4):
 
 
 # ---------------------------------------------------------------- buffer limit
+PFX = shared.PREFIX["hq"]
+
+
 def count_videos(out_dir: Path) -> int:
-    """Finished .mp4 files currently sitting in the downloads folder."""
-    return sum(1 for _ in out_dir.rglob("*.mp4"))
+    """hq videos currently in the downloads folder (finished and in progress)."""
+    return shared.count_site(out_dir, PFX)
 
 
-def wait_for_slot(out_dir: Path, limit: int, poll: float):
-    """Block until the folder holds fewer than `limit` videos. Another service
-    consumes and deletes videos; each deletion frees a slot for the next one."""
-    if not limit:
-        return
-    announced = False
-    while (n := count_videos(out_dir)) >= limit:
-        if not announced:
-            log(f"  buffer full ({limit} videos) - waiting for videos to be removed...")
-            announced = True
-        diag.sleep(poll, f"buffer full: {n}/{limit} videos in {out_dir} - waiting for the uploader")
-    if announced:
-        log("  slot free, continuing")
+def wait_for_slot(out_dir: Path, args):
+    """Block until this site holds < --limit videos and all sites < --total-limit."""
+    shared.wait_for_slot(out_dir, PFX, args.limit, args.total_limit, args.poll, log=log)
 
 
 # ---------------------------------------------------------------- main loop
 def process_actress(page, slug, name, args, state, out_dir):
-    folder = out_dir / safe(name)
-    folder.mkdir(parents=True, exist_ok=True)
+    folder = out_dir          # flat: every video goes straight into the downloads folder
     url = f"{BASE}/actress/{slug}"
     referer = f"{BASE}/girls"
     pageno, count = 1, 0
@@ -427,7 +420,7 @@ def process_actress(page, slug, name, args, state, out_dir):
                 log(f"  skip {vid} (too short)"); continue
             if state.title_done(list_title, actresses=None):   # cheap check before opening the page
                 log(f"  skip {vid} (same title already downloaded: '{list_title}')"); continue
-            wait_for_slot(out_dir, args.buffer, args.poll)
+            wait_for_slot(out_dir, args)
             diag.status(f"[{name}] video {vid}: reading page, checking length, downloading")
             try:
                 info = scrape_video(page, vurl, referer=url)
@@ -445,7 +438,7 @@ def process_actress(page, slug, name, args, state, out_dir):
                     if dur < args.min_minutes * 60:
                         log(f"  skip {vid}: {dur/60:.1f} min < {args.min_minutes:g} min")
                         state.mark_skipped(vid); time.sleep(args.delay); continue
-                fname = f"{vid}-{safe(info['title'])}"
+                fname = f"{PFX}-{vid}-{safe(info['title'])}"
                 dest = folder / f"{fname}.mp4"
                 mins = f" {dur/60:.1f}min" if dur else ""
                 log(f"  {vid} '{info['title']}' [{q}{'p' if q.isdigit() else ''}]{mins} cats={info['categories']}")
@@ -478,10 +471,7 @@ def main():
     ap.add_argument("--delay", type=float, default=3.0, help="seconds between videos")
     ap.add_argument("--min-minutes", type=float, default=11.0,
                     help="never download videos shorter than this (0 = no limit)")
-    ap.add_argument("--buffer", type=int, default=10,
-                    help="max videos kept in the output folder; waits for another "
-                         "service to delete some before downloading more (0 = no limit)")
-    ap.add_argument("--poll", type=float, default=10.0, help="seconds between buffer checks")
+    shared.add_limit_args(ap)
     ap.add_argument("--headed", action="store_true", help="show the browser")
     args = ap.parse_args()
     disable_quickedit()
@@ -493,8 +483,8 @@ def main():
 
     out_dir = Path(args.out).resolve(); out_dir.mkdir(parents=True, exist_ok=True)
     diag.start("downloader", Path(__file__).resolve().parent / "logs")
-    diag.add_info(lambda: f"folder {out_dir}: {count_videos(out_dir)} .mp4 (buffer {args.buffer}), "
-                          f"{sum(1 for _ in out_dir.rglob('*.part'))} .part")
+    diag.add_info(lambda: f"folder {out_dir}: hq {count_videos(out_dir)}/{args.limit}, all {shared.count_total(out_dir)}/{args.total_limit}, "
+                          f"{sum(1 for _ in out_dir.glob('*.part'))} .part")
     state = State(out_dir / "state.json")
     state.seed_titles(out_dir)
 

@@ -5,11 +5,12 @@ Flow:
   1. https://veporn.com/videos?sort=newest   (Videos tab, "Newest" filter)
   2. the list is infinite-scroll: scroll down to load more cards, newest first
   3. open each video page -> direct MP4 url from the player's <source>
-  4. stream MP4 to downloads_veporn/<Actress>/<id>-<title>.mp4 (+ .json metadata), the same
+  4. stream MP4 to downloads/vp-<id>-<title>.mp4 (+ .json metadata), the same
      layout and rules as bot.py (hqporner): one folder per model, buffer of 10, resumable
 
-State is kept in downloads_veporn/state.json so re-running resumes where it stopped.
+State is kept in downloads/state.json (keys done_veporn...) so re-running resumes where it stopped.
 """
+import shared
 import argparse, json, platform, re, struct, sys, time
 from collections import deque
 from pathlib import Path
@@ -36,65 +37,12 @@ def safe(name: str, maxlen=100) -> str:
     return f"_{name}" if name.lower() in WIN_RESERVED else name
 
 
-class State:
-    def __init__(self, path: Path):
-        self.path = path
-        self.done = []
-        self.skipped = []
-        if path.exists():
-            try:
-                d = json.loads(path.read_text(encoding="utf-8"))
-                self.done = d.get("done_videos", [])
-                self.skipped = d.get("skipped_short_veporn", [])
-            except ValueError:
-                pass
-
-    def mark_skipped(self, vid):
-        self.skipped.append(vid); self.mark(None)
-
-    def mark(self, vid):
-        if vid is not None:
-            self.done.append(vid)
-        # the uploader keeps its own keys (uploaded_videos...) in this same file: replace only ours
-        try:
-            current = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(current, dict):
-                current = {}
-        except (OSError, ValueError):
-            current = {}
-        current["done_videos"] = self.done
-        current["skipped_short_veporn"] = self.skipped
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(current, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+PFX = shared.PREFIX["veporn"]
 
 
-def model_folder(info: dict) -> str:
-    """Folder name for a video: its first pornstar, spaces -> '_' (same rule as bot.py)."""
-    stars = info.get("pornstars") or []
-    return safe(stars[0]) if stars else "unknown"
-
-
-def migrate_flat(out_dir: Path):
-    """Move videos from the old flat layout into <Actress>/ folders (finished files only)."""
-    for js in out_dir.glob("*.json"):
-        if js.name == "state.json":
-            continue
-        mp4 = js.with_suffix(".mp4")
-        if not mp4.exists():
-            continue
-        try:
-            info = json.loads(js.read_text(encoding="utf-8"))
-        except ValueError:
-            continue
-        info.setdefault("actresses", info.get("pornstars") or [])
-        info["model"] = (info["actresses"] or [""])[0]
-        folder = out_dir / model_folder(info)
-        folder.mkdir(exist_ok=True)
-        js.write_text(json.dumps(info, indent=1, ensure_ascii=False), encoding="utf-8")
-        mp4.replace(folder / mp4.name)
-        js.replace(folder / js.name)
-        log(f"  moved {mp4.name} -> {folder.name}/")
+def State(path: Path):
+    """History in the shared downloads/state.json (keys done_veporn / skipped_short_veporn)."""
+    return shared.SiteState(path, "done_veporn", "skipped_short_veporn")
 
 
 # ---------------------------------------------------------------- scraping
@@ -239,31 +187,17 @@ def download(url, dest: Path, referer, retries=4, should_stop=None, check_every=
 
 
 # ---------------------------------------------------------------- buffer limit
-def wait_for_slot(out_dir: Path, limit: int, poll: float, on_poll=None):
-    if not limit:
-        return
-    announced = False
-    while sum(1 for _ in out_dir.rglob("*.mp4")) >= limit:
-        if not announced:
-            log(f"  buffer full ({limit} videos) - waiting for videos to be removed...")
-            announced = True
-        if on_poll:
-            on_poll()
-        time.sleep(poll)
-    if announced:
-        log("  slot free, continuing")
+def wait_for_slot(out_dir: Path, args, on_poll=None):
+    shared.wait_for_slot(out_dir, PFX, args.limit, args.total_limit, args.poll, on_poll=on_poll, log=log)
 
 
 # ---------------------------------------------------------------- main loop
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("--out", default="downloads_veporn")
+    ap.add_argument("--out", default=str(shared.DEFAULT_OUT))
     ap.add_argument("--max-videos", type=int, default=1000, help="stop after N latest videos, 0 = no limit")
     ap.add_argument("--delay", type=float, default=3.0, help="seconds between videos")
-    ap.add_argument("--buffer", type=int, default=10,
-                    help="max videos kept in the output folder; waits for another service "
-                         "to delete some before downloading more (0 = no limit)")
-    ap.add_argument("--poll", type=float, default=10.0, help="seconds between buffer checks")
+    shared.add_limit_args(ap)
     ap.add_argument("--min-minutes", type=float, default=11.0,
                     help="never download videos shorter than this (0 = no limit)")
     ap.add_argument("--headed", action="store_true", help="show the browser")
@@ -274,7 +208,6 @@ def main():
         except Exception: pass
 
     out_dir = Path(args.out).resolve(); out_dir.mkdir(parents=True, exist_ok=True)
-    migrate_flat(out_dir)
     state = State(out_dir / "state.json")
     seen, count = set(), 0
     backlog = deque()     # older videos, in list order (newest first), filled by scrolling
@@ -330,7 +263,7 @@ def main():
                 continue
             # wait for a free buffer slot (keep watching the front while waiting), then pick:
             # a newer video always goes before the older backlog
-            wait_for_slot(out_dir, args.buffer, args.poll, on_poll=check_front)
+            wait_for_slot(out_dir, args, on_poll=check_front)
             check_front()
             href = priority.popleft() if priority else backlog.popleft()
             slug = href.strip("/")
@@ -339,11 +272,10 @@ def main():
             try:
                 info = scrape_video(vpage, urljoin(BASE, href))
                 m = re.search(r"-(\d+)$", slug)
-                fname = f"{m.group(1) if m else 'x'}-{safe(info['title'])}"
-                folder = out_dir / model_folder(info)
-                folder.mkdir(parents=True, exist_ok=True)
+                fname = f"{PFX}-{m.group(1) if m else 'x'}-{safe(info['title'])}"
+                folder = out_dir          # flat: no sub folders
                 dest = folder / f"{fname}.mp4"
-                log(f"  {slug} '{info['title']}' [{folder.name}] cats={info['categories']}")
+                log(f"  {slug} '{info['title']}' cats={info['categories']}")
                 stars = info["pornstars"]
                 info.update(id=slug, file=dest.name, actresses=stars, model=stars[0] if stars else "")
                 if not dest.exists():

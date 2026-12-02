@@ -7,7 +7,7 @@ Flow, per channel (e.g. https://xhaccess.com/channels/tuktuk-patrol):
   2. open each video page, take the signed HLS master playlist (m3u8) from its HTML
   3. pick the best quality up to --quality, download all segments (parallel) and join them into
      one full-length .mp4 (H.264/AAC MP4, plays everywhere; ffmpeg - system or the bundled imageio-ffmpeg - joins the segments)
-  4. save downloads_xhaccess/<channel>/<id>-<title>.mp4 (+ .json metadata)
+  4. save downloads/xh-<id>-<title>.mp4 (+ .json metadata)
 
 Resumable: state.json lists finished videos; an interrupted video resumes from its segment.
 Usage:
@@ -15,6 +15,7 @@ Usage:
   python xhaccess_bot.py tuktuk-patrol other-channel --quality 720 --max-videos 5
 Only videos with the "full video" badge are downloaded (add --all-videos for every video).
 """
+import shared
 import argparse, json, platform, re, sys, time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -67,26 +68,12 @@ def initials(html: str) -> dict:
     return json.loads(m.group(1))
 
 
-class State:
-    def __init__(self, path: Path):
-        self.path, self.done = path, []
-        if path.exists():
-            try:
-                self.done = json.loads(path.read_text(encoding="utf-8")).get("done_xhaccess", [])
-            except ValueError:
-                pass
+PFX = shared.PREFIX["xhaccess"]
 
-    def mark(self, vid):
-        self.done.append(vid)
-        try:
-            cur = json.loads(self.path.read_text(encoding="utf-8"))
-            cur = cur if isinstance(cur, dict) else {}
-        except (OSError, ValueError):
-            cur = {}
-        cur["done_xhaccess"] = self.done
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cur, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+
+def State(path: Path):
+    """History in the shared downloads/state.json (key done_xhaccess)."""
+    return shared.SiteState(path, "done_xhaccess")
 
 
 # ---------------------------------------------------------------- scraping
@@ -241,17 +228,17 @@ def download_hls(playlist_url, dest: Path, workers=8, retries=3):
 
 
 # ---------------------------------------------------------------- main
-def process_video(it, channel, out_dir, state, quality, min_seconds):
+def process_video(it, channel, out_dir, state, quality, min_seconds, args):
     vid = str(it["id"])
     if vid in state.done:
         return "done"
     if min_seconds and it["duration"] < min_seconds:
         log(f"  skip {vid} '{it['title']}' ({it['duration'] // 60} min < minimum)")
         return "short"
-    folder = out_dir / safe(channel)
-    folder.mkdir(parents=True, exist_ok=True)
-    fname = f"{vid}-{safe(it['title'])}"
+    folder = out_dir          # flat: no channel sub folders
+    fname = f"{PFX}-{vid}-{safe(it['title'])}"
     dest = folder / f"{fname}.mp4"
+    shared.wait_for_slot(out_dir, PFX, args.limit, args.total_limit, args.poll, log=log)
     for attempt in range(1, 4):          # fresh signed URLs on every attempt; download resumes
         try:
             info = scrape_video(it["pageURL"])
@@ -275,11 +262,12 @@ def process_video(it, channel, out_dir, state, quality, min_seconds):
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("channels", nargs="+", help="channel URL(s) or slug(s), e.g. tuktuk-patrol")
-    ap.add_argument("--out", default="downloads_xhaccess")
+    ap.add_argument("--out", default=str(shared.DEFAULT_OUT))
     ap.add_argument("--quality", type=int, default=1080, help="max height, best available up to this (default 1080)")
     ap.add_argument("--max-videos", type=int, default=0, help="per channel, 0 = all")
     ap.add_argument("--min-minutes", type=float, default=0, help="skip videos shorter than this (default: none)")
     ap.add_argument("--delay", type=float, default=2.0, help="seconds between videos")
+    shared.add_limit_args(ap)
     ap.add_argument("--all-videos", action="store_true",
                     help='also download videos without the "full video" badge (default: badge only)')
     args = ap.parse_args()
@@ -297,7 +285,7 @@ def main():
                 break
             if not (args.all_videos or it.get("hasProducerBadge")):
                 continue      # only videos carrying the "full video" badge
-            res = process_video(it, slug, out_dir, state, args.quality, args.min_minutes * 60)
+            res = process_video(it, slug, out_dir, state, args.quality, args.min_minutes * 60, args)
             if res in ("ok", "failed"):
                 n += 1
                 time.sleep(args.delay)

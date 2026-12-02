@@ -4,7 +4,7 @@
 Flow:
   1. https://www.trendyporn.com/most-recent/  -> take the first 20 video links (page order = newest first)
   2. open each video page -> direct MP4 url from <source>, resolution from "Resolution: WxH"
-  3. only 720p videos are downloaded -> downloads/<id>-<title>.mp4 (+ .json metadata)
+  3. only 720p videos are downloaded -> downloads/tp-<id>-<title>.mp4 (+ .json metadata)
 
 Sliding window of 20: on every poll only the first 20 entries of the list are looked at.
 Anything already in state.json is ignored; anything new that shows up at the front is downloaded.
@@ -13,8 +13,9 @@ Older videos that fall out of the top 20 are NEVER back-filled.
 Usage:
   python trendyporn_bot.py            # poll forever (every 5 minutes)
   python trendyporn_bot.py --once     # single pass, then exit
-  python trendyporn_bot.py --interval 120 --limit 20
+  python trendyporn_bot.py --limit 5 --total-limit 20   # 5 of its own videos, 20 across all sites
 """
+import shared
 import argparse, html, json, re, sys, time
 from pathlib import Path
 
@@ -23,7 +24,8 @@ import requests
 BASE = "https://www.trendyporn.com"
 LIST_URL = f"{BASE}/most-recent/"
 UA = "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36"
-OUT_DIR = Path(__file__).parent / "downloads"  # same folder as the other bots
+OUT_DIR = shared.DEFAULT_OUT   # same flat folder as the other bots
+PFX = shared.PREFIX["trendyporn"]
 TARGET_HEIGHT = 720
 
 LINK_RE = re.compile(r'href="(?:https://www\.trendyporn\.com)?(/video/[^"]*?-(\d+)\.html)"')
@@ -43,33 +45,9 @@ def safe(name: str, maxlen=80) -> str:
     return re.sub(r"[^\w]+", "_", name.strip()).strip("_")[:maxlen].rstrip("_") or "untitled"
 
 
-class State:
-    def __init__(self, path: Path):
-        self.path = path
-        self.done, self.skipped = [], []
-        if path.exists():
-            try:
-                d = json.loads(path.read_text(encoding="utf-8"))
-                self.done, self.skipped = d.get("done_trendyporn", []), d.get("skipped_trendyporn", [])
-            except ValueError:
-                pass
-
-    def seen(self, vid):
-        return vid in self.done or vid in self.skipped
-
-    def save(self):
-        # state.json is shared with the other bots/uploader: update only our own keys
-        try:
-            cur = json.loads(self.path.read_text(encoding="utf-8"))
-            if not isinstance(cur, dict):
-                cur = {}
-        except (OSError, ValueError):
-            cur = {}
-        cur["done_trendyporn"] = self.done
-        cur["skipped_trendyporn"] = self.skipped
-        tmp = self.path.with_suffix(".json.tmp")
-        tmp.write_text(json.dumps(cur, indent=1), encoding="utf-8")
-        tmp.replace(self.path)
+def State(path: Path):
+    """History in the shared downloads/state.json (keys done_trendyporn / skipped_trendyporn)."""
+    return shared.SiteState(path, "done_trendyporn", "skipped_trendyporn")
 
 
 def get(url, **kw):
@@ -142,46 +120,60 @@ def process(vid, url, state: State):
         return
     if info["height"] != TARGET_HEIGHT:
         log(f"[{vid}] resolution {info['height']}p != {TARGET_HEIGHT}p, skipped")
-        state.skipped.append(vid)
-        state.save()
+        state.mark_skipped(vid)
         return
-    dest = OUT_DIR / f"{vid}-{safe(info['title'])}.mp4"
+    dest = OUT_DIR / f"{PFX}-{vid}-{safe(info['title'])}.mp4"
     log(f"[{vid}] downloading: {info['title']}")
     download(info["mp4"], dest)
     dest.with_suffix(".json").write_text(
-        json.dumps({"id": vid, "url": url, "title": info["title"], "height": info["height"]}, indent=1),
+        json.dumps({"id": f"{PFX}-{vid}", "url": url, "title": info["title"], "height": info["height"]}, indent=1),
         encoding="utf-8")
-    state.done.append(vid)
-    state.save()
+    state.mark(vid)
     log(f"[{vid}] done -> {dest.name} ({dest.stat().st_size / 1e6:.0f} MB)")
 
 
-def poll(limit, state):
-    items = list_recent(limit)
+def poll(args, state) -> bool:
+    """One step. Returns True if a video was handled (then poll again at once), False if idle."""
+    items = list_recent(args.limit_window)
     new = [(v, u) for v, u in items if not state.seen(v)]
+    if not new:
+        return False
+    # newest first: a video that just appeared at the front goes before older ones
+    vid, url = new[0]
     log(f"top {len(items)} fetched, {len(new)} new")
-    # oldest of the new ones first, so the newest video ends up last (= most recent upload)
-    for vid, url in reversed(new):
-        try:
-            process(vid, url, state)
-        except Exception as e:  # keep the bot alive; the video is retried next poll
-            log(f"[{vid}] failed: {e}")
+    shared.wait_for_slot(OUT_DIR, PFX, args.limit, args.total_limit, args.poll, log=log)
+    # the window may have moved while we waited: re-read it, then take the newest unseen video
+    items = list_recent(args.limit_window)
+    new = [(v, u) for v, u in items if not state.seen(v)]
+    if not new:
+        return False
+    vid, url = new[0]
+    try:
+        process(vid, url, state)
+    except Exception as e:      # keep the bot alive; the video is retried
+        log(f"[{vid}] failed: {e}")
+        time.sleep(30)
+    return True
 
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--limit", type=int, default=20, help="size of the sliding window (default 20)")
-    ap.add_argument("--interval", type=int, default=300, help="seconds between polls (default 300)")
-    ap.add_argument("--once", action="store_true", help="single pass then exit")
+    ap.add_argument("--limit-window", type=int, default=20, help="newest N videos of the list to watch (default 20)")
+    ap.add_argument("--interval", type=int, default=300, help="seconds between list checks when idle (default 300)")
+    ap.add_argument("--once", action="store_true", help="download what is new now, then exit")
+    shared.add_limit_args(ap)
     args = ap.parse_args()
 
     OUT_DIR.mkdir(exist_ok=True)
     state = State(OUT_DIR / "state.json")
     while True:
         try:
-            poll(args.limit, state)
+            busy = poll(args, state)
         except Exception as e:
             log(f"poll failed: {e}")
+            busy = False
+        if busy:
+            continue
         if args.once:
             break
         time.sleep(args.interval)
