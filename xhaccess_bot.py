@@ -108,7 +108,11 @@ def scrape_video(url):
     m = M3U8_RE.search(r.text)
     if not m:
         raise RuntimeError("no HLS playlist found on video page")
+    tags = (d.get("videoTagsComponent") or {}).get("tags") or []
+    cats = [t["name"] for t in tags if t.get("isCategory") and t.get("name") and t["name"] != "HD Videos"]
+    cats += [t["name"] for t in tags if t.get("isTag") and t.get("name") and t["name"] not in cats]
     return {
+        "categories": cats,   # categories first, then tags (the uploader turns them into #hashtags)
         "id": vm["id"], "slug": vm["idHashSlug"], "title": vm["title"], "duration": vm["duration"],
         "created": vm.get("created"), "views": vm.get("views"), "page": url,
         "description": vm.get("description"), "master": m.group(0),
