@@ -31,6 +31,10 @@ TARGET_HEIGHT = 720
 LINK_RE = re.compile(r'href="(?:https://www\.trendyporn\.com)?(/video/[^"]*?-(\d+)\.html)"')
 SRC_RE = re.compile(r'<source[^>]+src=["\']([^"\']+\.mp4[^"\']*)["\']', re.I)
 RES_RE = re.compile(r"Resolution:\s*(\d+)\s*x\s*(\d+)", re.I)
+CATS_RE = re.compile(r"Categories:(.*?)</div>", re.S)
+TAGS_RE = re.compile(r"Tags:(.*?)</div>", re.S)
+DATE_RE = re.compile(r"Added Date:\s*<span>([^<]+)</span>")
+A_RE = re.compile(r"<a [^>]*>([^<]+)</a>")
 TITLE_RE = re.compile(r'og:title"\s+content="([^"]*)"')
 
 session = requests.Session()
@@ -80,7 +84,15 @@ def parse_video(url):
     src = SRC_RE.search(page)
     res = RES_RE.search(page)
     title = TITLE_RE.search(page)
+    def links(rx):
+        m = rx.search(page)
+        return [html.unescape(t).strip() for t in A_RE.findall(m.group(1))] if m else []
+
+    date = DATE_RE.search(page)
+    cats = links(CATS_RE)
     return {
+        "categories": cats + [t for t in links(TAGS_RE) if t not in cats],
+        "added": date.group(1).strip() if date else None,
         "mp4": html.unescape(src.group(1)) if src else None,
         "height": int(res.group(2)) if res else None,
         "title": html.unescape(title.group(1)) if title else "untitled",
@@ -126,7 +138,8 @@ def process(vid, url, state: State):
     log(f"[{vid}] downloading: {info['title']}")
     download(info["mp4"], dest)
     dest.with_suffix(".json").write_text(
-        json.dumps({"id": f"{PFX}-{vid}", "url": url, "title": info["title"], "height": info["height"]}, indent=1),
+        json.dumps({"id": f"{PFX}-{vid}", "url": url, "title": info["title"], "height": info["height"],
+                    "categories": info["categories"], "added": info["added"], "file": dest.name}, indent=1),
         encoding="utf-8")
     state.mark(vid)
     log(f"[{vid}] done -> {dest.name} ({dest.stat().st_size / 1e6:.0f} MB)")
